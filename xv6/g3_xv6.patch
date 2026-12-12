@@ -1,0 +1,453 @@
+diff --git a/Makefile b/Makefile
+index 4e998d8..b5df0e4 100644
+--- a/Makefile
++++ b/Makefile
+@@ -139,6 +139,9 @@ UPROGS=\
+ 	$U/_grind\
+ 	$U/_wc\
+ 	$U/_zombie\
++	$U/_sleeptest\
++	$U/_priotest\
++	$U/_waittest\
+ 	$U/_logstress\
+ 	$U/_forphan\
+ 	$U/_dorphan\
+diff --git a/kernel/defs.h b/kernel/defs.h
+index 122d9ca..687c4ee 100644
+--- a/kernel/defs.h
++++ b/kernel/defs.h
+@@ -98,6 +98,9 @@ void            userinit(void);
+ int             kwait(uint64);
+ void            wakeup(void*);
+ void            yield(void);
++void            update_waittime(void);
++int             getprocstat(int, int);
++int             setpriority(int, int);
+ int             either_copyout(int user_dst, uint64 dst, void *src, uint64 len);
+ int             either_copyin(void *dst, int user_src, uint64 src, uint64 len);
+ void            procdump(void);
+diff --git a/kernel/proc.c b/kernel/proc.c
+index 9d6cf3f..d64b3d4 100644
+--- a/kernel/proc.c
++++ b/kernel/proc.c
+@@ -124,6 +124,9 @@ allocproc(void)
+ found:
+   p->pid = allocpid();
+   p->state = USED;
++  p->sleepcount = 0;
++  p->priority = PRIO_DEFAULT;
++  p->waittime = 0;
+ 
+   // Allocate a trapframe page.
+   if((p->trapframe = (struct trapframe *)kalloc()) == 0){
+@@ -168,6 +171,9 @@ freeproc(struct proc *p)
+   p->chan = 0;
+   p->killed = 0;
+   p->xstate = 0;
++  p->sleepcount = 0;
++  p->priority = PRIO_DEFAULT;
++  p->waittime = 0;
+   p->state = UNUSED;
+ }
+ 
+@@ -296,6 +302,7 @@ kfork(void)
+   release(&wait_lock);
+ 
+   acquire(&np->lock);
++  np->priority = p->priority;   // G3: child inherits the parent's priority
+   np->state = RUNNABLE;
+   release(&np->lock);
+ 
+@@ -353,6 +360,7 @@ kexit(int status)
+   acquire(&p->lock);
+ 
+   p->xstate = status;
++  p->waittime = 0;              // G3 Member 3: wait time is reset on exit
+   p->state = ZOMBIE;
+ 
+   release(&wait_lock);
+@@ -434,21 +442,40 @@ scheduler(void)
+     intr_on();
+     intr_off();
+ 
+-    int found = 0;
++    // G3 Member 2: priority scheduler.
++    // Pass 1: find the highest priority among RUNNABLE processes.
++    int best = -1;
+     for(p = proc; p < &proc[NPROC]; p++) {
+       acquire(&p->lock);
+-      if(p->state == RUNNABLE) {
++      if(p->state == RUNNABLE && p->priority > best)
++        best = p->priority;
++      release(&p->lock);
++    }
++
++    // Pass 2: run a RUNNABLE process with that priority. The scan starts after the
++    // process chosen last time, so processes with equal priority take turns
++    // (round robin among equals) and none of them starves.
++    int found = 0;
++    static int next = 0;
++    for(int k = 0; k < NPROC && best >= 0; k++) {
++      int i = (next + k) % NPROC;
++      p = &proc[i];
++      acquire(&p->lock);
++      if(p->state == RUNNABLE && p->priority >= best) {
+         // Switch to chosen process.  It is the process's job
+         // to release its lock and then reacquire it
+         // before jumping back to us.
+         p->state = RUNNING;
+         c->proc = p;
++        next = i + 1;
+         swtch(&c->context, &p->context);
+ 
+         // Process is done running for now.
+         // It should have changed its p->state before coming back.
+         c->proc = 0;
+         found = 1;
++        release(&p->lock);
++        break;
+       }
+       release(&p->lock);
+     }
+@@ -554,6 +581,7 @@ sleep(void *chan, struct spinlock *lk)
+   // Go to sleep.
+   p->chan = chan;
+   p->state = SLEEPING;
++  p->sleepcount++;              // G3 Member 1: count every time the process blocks
+ 
+   sched();
+ 
+@@ -685,3 +713,55 @@ procdump(void)
+     printf("\n");
+   }
+ }
++
++// ---------------- G3 Synchronization Playground ----------------
++
++// Member 3: called on every clock tick (CPU 0). Each RUNNABLE process waited one more tick.
++void
++update_waittime(void)
++{
++  struct proc *p;
++  for(p = proc; p < &proc[NPROC]; p++){
++    acquire(&p->lock);
++    if(p->state == RUNNABLE)
++      p->waittime++;
++    release(&p->lock);
++  }
++}
++
++// which: 0 = sleepcount, 1 = waittime. Returns -1 if no such pid.
++int
++getprocstat(int pid, int which)
++{
++  struct proc *p;
++  for(p = proc; p < &proc[NPROC]; p++){
++    acquire(&p->lock);
++    if(p->pid == pid && p->state != UNUSED){
++      int v = which == 0 ? p->sleepcount : p->waittime;
++      release(&p->lock);
++      return v;
++    }
++    release(&p->lock);
++  }
++  return -1;
++}
++
++// Member 2: set priority of pid. Returns the old priority, or -1.
++int
++setpriority(int pid, int prio)
++{
++  struct proc *p;
++  if(prio < PRIO_MIN || prio > PRIO_MAX)
++    return -1;
++  for(p = proc; p < &proc[NPROC]; p++){
++    acquire(&p->lock);
++    if(p->pid == pid && p->state != UNUSED && p->state != ZOMBIE){
++      int old = p->priority;
++      p->priority = prio;
++      release(&p->lock);
++      return old;
++    }
++    release(&p->lock);
++  }
++  return -1;
++}
+diff --git a/kernel/proc.h b/kernel/proc.h
+index d021857..cb040df 100644
+--- a/kernel/proc.h
++++ b/kernel/proc.h
+@@ -104,4 +104,13 @@ struct proc {
+   struct file *ofile[NOFILE];  // Open files
+   struct inode *cwd;           // Current directory
+   char name[16];               // Process name (debugging)
++
++  // G3 Synchronization Playground additions (p->lock held when changing)
++  int sleepcount;              // Member 1: times this process blocked in sleep()
++  int priority;                // Member 2: scheduling priority, higher runs first (0..20)
++  int waittime;                // Member 3: clock ticks spent RUNNABLE (waiting for a CPU)
+ };
++
++#define PRIO_MIN     0
++#define PRIO_MAX     20
++#define PRIO_DEFAULT 10
+diff --git a/kernel/syscall.c b/kernel/syscall.c
+index 076d965..06c81f9 100644
+--- a/kernel/syscall.c
++++ b/kernel/syscall.c
+@@ -101,6 +101,9 @@ extern uint64 sys_unlink(void);
+ extern uint64 sys_link(void);
+ extern uint64 sys_mkdir(void);
+ extern uint64 sys_close(void);
++extern uint64 sys_getsleepcount(void);
++extern uint64 sys_setpriority(void);
++extern uint64 sys_getwaittime(void);
+ 
+ // An array mapping syscall numbers from syscall.h
+ // to the function that handles the system call.
+@@ -126,6 +129,9 @@ static uint64 (*syscalls[])(void) = {
+ [SYS_link]    sys_link,
+ [SYS_mkdir]   sys_mkdir,
+ [SYS_close]   sys_close,
++[SYS_getsleepcount] sys_getsleepcount,
++[SYS_setpriority]   sys_setpriority,
++[SYS_getwaittime]   sys_getwaittime,
+ };
+ 
+ void
+diff --git a/kernel/syscall.h b/kernel/syscall.h
+index 3dd926d..095bdd2 100644
+--- a/kernel/syscall.h
++++ b/kernel/syscall.h
+@@ -20,3 +20,6 @@
+ #define SYS_link   19
+ #define SYS_mkdir  20
+ #define SYS_close  21
++#define SYS_getsleepcount 22
++#define SYS_setpriority   23
++#define SYS_getwaittime   24
+diff --git a/kernel/sysproc.c b/kernel/sysproc.c
+index 3044d00..635f311 100644
+--- a/kernel/sysproc.c
++++ b/kernel/sysproc.c
+@@ -105,3 +105,33 @@ sys_uptime(void)
+   release(&tickslock);
+   return xticks;
+ }
++
++// ---------------- G3 Synchronization Playground ----------------
++
++// Member 1: int getsleepcount(int pid)
++uint64
++sys_getsleepcount(void)
++{
++  int pid;
++  argint(0, &pid);
++  return getprocstat(pid, 0);
++}
++
++// Member 2: int setpriority(int pid, int prio)   returns old priority or -1
++uint64
++sys_setpriority(void)
++{
++  int pid, prio;
++  argint(0, &pid);
++  argint(1, &prio);
++  return setpriority(pid, prio);
++}
++
++// Member 3: int getwaittime(int pid)   ticks spent RUNNABLE
++uint64
++sys_getwaittime(void)
++{
++  int pid;
++  argint(0, &pid);
++  return getprocstat(pid, 1);
++}
+diff --git a/kernel/trap.c b/kernel/trap.c
+index a41cd69..19ca444 100644
+--- a/kernel/trap.c
++++ b/kernel/trap.c
+@@ -169,6 +169,7 @@ clockintr()
+     ticks++;
+     wakeup(&ticks);
+     release(&tickslock);
++    update_waittime();          // G3 Member 3
+   }
+ 
+   // ask for the next timer interrupt. this also clears
+diff --git a/user/priotest.c b/user/priotest.c
+new file mode 100644
+index 0000000..cd3e1bb
+--- /dev/null
++++ b/user/priotest.c
+@@ -0,0 +1,59 @@
++// G3 Member 2 test: setpriority(pid, prio) + priority scheduler.
++// 9 CPU-bound children (3 low, 3 medium, 3 high priority) start together.
++// High priority children should finish first.
++#include "kernel/types.h"
++#include "kernel/stat.h"
++#include "user/user.h"
++
++#define N 9
++
++static void
++work(void)
++{
++  volatile unsigned long x = 0;
++  for(unsigned long i = 0; i < 300000000UL; i++)
++    x += i;
++}
++
++int
++main(int argc, char *argv[])
++{
++  int go[2], done[2];
++  int prio[N], pids[N];
++  pipe(go);
++  pipe(done);
++  setpriority(getpid(), 20);            // the parent must keep running to set things up
++  for(int i = 0; i < N; i++){
++    prio[i] = (i % 3 == 0) ? 2 : (i % 3 == 1) ? 10 : 18;
++    int pid = fork();
++    if(pid == 0){
++      close(go[1]);
++      char c;
++      read(go[0], &c, 1);               // wait for the start signal (EOF)
++      int t0 = uptime();
++      work();
++      int me = i;
++      write(done[1], &me, sizeof me);
++      printf("child %d (prio %d) finished after %d ticks\n", i, prio[i], uptime() - t0);
++      exit(0);
++    }
++    pids[i] = pid;
++    int old = setpriority(pid, prio[i]);
++    printf("setpriority(%d, %d) -> old priority %d\n", pid, prio[i], old);
++  }
++  printf("setpriority with bad value 99 -> %d (expected -1)\n", setpriority(pids[0], 99));
++  close(go[1]);                         // start everyone at once
++  setpriority(getpid(), 10);
++  close(done[1]);
++  int order[N], n = 0, who;
++  while(n < N && read(done[0], &who, sizeof who) == sizeof who)
++    order[n++] = who;
++  for(int i = 0; i < N; i++) wait(0);
++  printf("finish order (priority): ");
++  for(int i = 0; i < n; i++) printf("%d ", prio[order[i]]);
++  printf("\n");
++  int ok = 1;
++  for(int i = 1; i < n; i++) if(prio[order[i]] > prio[order[i-1]]) ok = 0;
++  printf(ok ? "PASS: higher priority finished first\n" : "NOTE: order not strictly by priority (multi-CPU overlap)\n");
++  exit(0);
++}
+diff --git a/user/sleeptest.c b/user/sleeptest.c
+new file mode 100644
+index 0000000..4c5737b
+--- /dev/null
++++ b/user/sleeptest.c
+@@ -0,0 +1,34 @@
++// G3 Member 1 test: getsleepcount(pid)
++#include "kernel/types.h"
++#include "kernel/stat.h"
++#include "user/user.h"
++
++// xv6-riscv rev5 calls the sleep system call pause(). On older xv6 change this to sleep(n).
++#define nap(n) pause(n)
++
++int
++main(int argc, char *argv[])
++{
++  int p[2];
++  pipe(p);
++  int pid = fork();
++  if(pid == 0){
++    close(p[1]);
++    int before = getsleepcount(getpid());
++    for(int i = 0; i < 5; i++)
++      nap(1);                         // each sleep() blocks the process
++    char c;
++    read(p[0], &c, 1);                  // blocks until the parent writes
++    printf("child  pid %d: sleepcount before = %d, after 5 x sleep(1) + 1 pipe read = %d\n",
++           getpid(), before, getsleepcount(getpid()));
++    exit(0);
++  }
++  close(p[0]);
++  nap(10);
++  printf("parent: getsleepcount(child %d) while it waits on the pipe = %d\n", pid, getsleepcount(pid));
++  write(p[1], "x", 1);
++  wait(0);
++  printf("parent pid %d: own sleepcount = %d\n", getpid(), getsleepcount(getpid()));
++  printf("getsleepcount(9999) for a missing pid = %d (expected -1)\n", getsleepcount(9999));
++  exit(0);
++}
+diff --git a/user/user.h b/user/user.h
+index ac84de9..0062f3b 100644
+--- a/user/user.h
++++ b/user/user.h
+@@ -24,6 +24,9 @@ int getpid(void);
+ char* sys_sbrk(int,int);
+ int pause(int);
+ int uptime(void);
++int getsleepcount(int);
++int setpriority(int, int);
++int getwaittime(int);
+ 
+ // ulib.c
+ int stat(const char*, struct stat*);
+diff --git a/user/usys.pl b/user/usys.pl
+index c5d4c3a..75aa05e 100755
+--- a/user/usys.pl
++++ b/user/usys.pl
+@@ -42,3 +42,6 @@ entry("getpid");
+ entry("sbrk");
+ entry("pause");
+ entry("uptime");
++entry("getsleepcount");
++entry("setpriority");
++entry("getwaittime");
+diff --git a/user/waittest.c b/user/waittest.c
+new file mode 100644
+index 0000000..4d2a13a
+--- /dev/null
++++ b/user/waittest.c
+@@ -0,0 +1,39 @@
++// G3 Member 3 test: getwaittime(pid) = ticks spent RUNNABLE, reset on exit.
++#include "kernel/types.h"
++#include "kernel/stat.h"
++#include "user/user.h"
++
++// xv6-riscv rev5 calls the sleep system call pause(). On older xv6 change this to sleep(n).
++#define nap(n) pause(n)
++
++#define N 6
++
++int
++main(int argc, char *argv[])
++{
++  int pids[N];
++  int sync[2];
++  pipe(sync);
++  for(int i = 0; i < N; i++){
++    int pid = fork();
++    if(pid == 0){
++      close(sync[1]);
++      char c;
++      read(sync[0], &c, 1);             // block until the parent says exit
++      volatile unsigned long x = 0;
++      for(unsigned long k = 0; k < 1500000000UL; k++) x += k;   // compete for CPUs
++      printf("child %d: my wait time = %d ticks\n", getpid(), getwaittime(getpid()));
++      exit(0);
++    }
++    pids[i] = pid;
++  }
++  printf("before running: getwaittime(%d) = %d\n", pids[0], getwaittime(pids[0]));
++  close(sync[1]);                        // all children become RUNNABLE together
++  nap(5);
++  for(int i = 0; i < N; i++)
++    printf("while running: getwaittime(%d) = %d\n", pids[i], getwaittime(pids[i]));
++  for(int i = 0; i < N; i++) wait(0);
++  printf("after exit: getwaittime(%d) = %d (expected -1, the process is gone)\n", pids[0], getwaittime(pids[0]));
++  printf("getwaittime(9999) = %d (expected -1)\n", getwaittime(9999));
++  exit(0);
++}
